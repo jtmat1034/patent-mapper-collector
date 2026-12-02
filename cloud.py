@@ -148,7 +148,7 @@ def run_oact(store, st, cfg, tmp):
             out = os.path.join(tmp, "labels_" + f["fileName"] + ".jsonl.gz")
             samp = os.path.join(tmp, "samples_" + f["fileName"] + ".jsonl.gz")
             evp = os.path.join(tmp, "events_" + f["fileName"] + ".jsonl.gz")
-            counts, n_s = {}, 0
+            counts, n_s = {}, {}
             with gzip.open(out, "wt") as g, gzip.open(samp, "wt") as gs, gzip.open(evp, "wt") as ge:
                 for obj in C.json_members(z):
                     for rec in C.oa_records(obj):
@@ -162,11 +162,12 @@ def run_oact(store, st, cfg, tmp):
                         counts[why] = counts.get(why, 0) + 1
                         if row:
                             g.write(json.dumps(row) + "\n")
-                            if n_s < 20:
+                            tier = "s" if row.get("strict") else "l"
+                            if n_s.get(tier, 0) < (25 if tier == "s" else 10):  # raw text kept for audits
+                                n_s[tier] = n_s.get(tier, 0) + 1
                                 t = rec.get("oaText") or rec.get("bodyText")
                                 gs.write(json.dumps({"app": row["app"], "date": row["date"], "row": row,
                                                      "text": "\n".join(t) if isinstance(t, list) else t}) + "\n")
-                                n_s += 1
             os.remove(z)
             pending["work/labels/%s.jsonl.gz" % f["fileName"]] = out
             pending["work/samples/%s.jsonl.gz" % f["fileName"]] = samp
@@ -282,6 +283,9 @@ def candidate_rows(app, pub, kind, doc, db):
         return [], "claim_count_mismatch"
     rel = C.RELATED.search(doc)
     links = sorted({C.digits(x) for x in C.REL_DOC.findall(rel.group(0))} - {"", app}) if rel else []
+    filed = a.get("filed") or ""
+    eff = min([d for d in (filed, C.earliest_related_date(doc)) if d] or [""])
+    strict = a.get("strict") or {}
     rows = []
     quotes = a.get("quotes") or {}
     if any(r == pub for v in a["labels"].values() for r, _ in v):
@@ -296,6 +300,7 @@ def candidate_rows(app, pub, kind, doc, db):
         rows.append({"id": "%s-%s" % (app, k), "application": app, "publication": pub, "kind": kind,
                      "claim_number": int(k), "claim_text": cl[k][0], "claim_text_with_parents": text,
                      "independent": independent, "answers": answers, "quotes": q,
+                     "strict_answers": strict.get(k), "filed": filed, "effective_date": eff,
                      "office_action_date": a["date"], "art_unit": a["art_unit"], "related": links})
     return rows, "ok"
 
@@ -343,7 +348,8 @@ def run_appxml(store, st, cfg, tmp):
                         if pub in pubs and pub not in have:
                             paras = C.paragraphs(doc)
                             if paras:
-                                corpus_line = (json.dumps({"pub": pub, "kind": kind, "paragraphs":
+                                corpus_line = (json.dumps({"pub": pub, "kind": kind, "date": C.pub_date(doc[:6000]),
+                                                           "paragraphs":
                                                            {str(k): v for k, v in sorted(paras.items())}}),
                                                json.dumps([pub, C.ranges(paras)]))
                             else:
@@ -432,17 +438,20 @@ def is_claim_quote(quote, claim_text):
 
 
 AUDIT_N = int(os.environ.get("PM_AUDIT_N", "1000"))
+AUDIT_TEST_SHARE = 0.7  # of the audit sample: 70% strict test rows, 30% loose train rows
+TEST_SHARE = float(os.environ.get("PM_TEST_SHARE", "0.06"))  # newest share of strict applications held out
 
 
 AUDIT = {}
+FINAL_MIN = int(os.environ.get("PM_FINAL_MIN", "280"))
 
 
-def check_quotes(store, cand, tmp):
+def check_quotes(store, cand, tmp, pick):
     """Look up every quoted (publication, paragraph) in the corpus.
-    Returns {app: n_failed}, {app: n_ok}, {(app, "pub|para") that matched}."""
+    pick(row) -> "test", "train" or None says which audit pool a row may join.
+    Returns {app: n_failed}, {app: n_ok}, {(app, "pub|para") matched}, {(app, "pub|para") mismatched}."""
     need = {}  # pub -> {para: [(app, quote)]}
     claim_quotes = 0
-    # audit pool: one random claim row per application that has a saved office-action sample
     sample_apps = set()
     for path in store.files("work/samples/"):
         local = store.get(path, os.path.join(tmp, "samp"))
@@ -452,7 +461,7 @@ def check_quotes(store, cand, tmp):
                     sample_apps.add(json.loads(line)["app"])
                 except Exception:
                     continue
-    audit_pick = {}  # app -> (score, row id, answers)
+    audit_pick = {"test": {}, "train": {}}  # app -> (score, row id, answers)
     for p in cand:
         with gzip.open(p, "rt") as f:
             for line in f:
@@ -461,10 +470,13 @@ def check_quotes(store, cand, tmp):
                 except Exception:
                     continue
                 if r["application"] in sample_apps:
-                    sc = hashlib.sha1(r["id"].encode()).hexdigest()
-                    old = audit_pick.get(r["application"])
-                    if old is None or sc < old[0]:
-                        audit_pick[r["application"]] = (sc, r["id"], r["answers"])
+                    pool = pick(r)
+                    if pool:
+                        sc = hashlib.sha1(r["id"].encode()).hexdigest()
+                        old = audit_pick[pool].get(r["application"])
+                        if old is None or sc < old[0]:
+                            audit_pick[pool][r["application"]] = (sc, r["id"], (r.get("strict_answers") or [])
+                                                                  + r["answers"])
                 for key, q in r.get("quotes", {}).items():
                     try:
                         if is_claim_quote(q, r.get("claim_text_with_parents") or r.get("claim_text") or ""):
@@ -474,7 +486,9 @@ def check_quotes(store, cand, tmp):
                     except Exception:
                         continue
                     need.setdefault(pub, {}).setdefault(n, []).append((r["application"], q))
-    pool = sorted(audit_pick.values())[:int(AUDIT_N * 1.6)]
+    n_test = int(AUDIT_N * AUDIT_TEST_SHARE)
+    pool = (sorted(audit_pick["test"].values())[:int(n_test * 1.6)]
+            + sorted(audit_pick["train"].values())[:int((AUDIT_N - n_test) * 1.6)])
     AUDIT["ids"] = {x[1] for x in pool}
     want = {}
     for _, _, answers in pool:
@@ -482,7 +496,7 @@ def check_quotes(store, cand, tmp):
             want.setdefault(q, set()).add(str(n))
     AUDIT["paras"] = {}
     AUDIT["claim_quotes"] = claim_quotes
-    bad, good, verified = {}, {}, set()
+    bad, good, verified, bad_keys = {}, {}, set(), set()
     for path in store.files("corpus/"):
         local = store.get(path, os.path.join(tmp, "corp"))
         with gzip.open(local, "rt") as f:
@@ -506,8 +520,12 @@ def check_quotes(store, cand, tmp):
                             verified.add((app, d["pub"] + "|" + n))
                         elif ok is False:
                             bad[app] = bad.get(app, 0) + 1
+                            bad_keys.add((app, d["pub"] + "|" + n))
         os.remove(local)
-    return bad, good, verified
+    return bad, good, verified, bad_keys
+
+
+SPLITS = ("train", "test", "train_after_cutoff")
 
 
 def run_final(store, st, tmp):
@@ -523,8 +541,8 @@ def run_final(store, st, tmp):
                 index.setdefault(pub, spec)
         os.remove(p)
     cand = current(store.get_prefix("work/candidates/", os.path.join(tmp, "cand")), "appxml_done", "appxml_skipped")
-    fam, best = C.Families(), {}
-    for p in cand:  # pass 1: families, and which publication of each application to use (A1 first)
+    fam, best, strict_dates = C.Families(), {}, {}
+    for p in cand:  # pass 1: families, which publication of each application to use (A1 first), strict dates
         with gzip.open(p, "rt") as f:
             for line in f:
                 try:
@@ -537,15 +555,32 @@ def run_final(store, st, tmp):
                 b = best.get(r["application"])
                 if b is None or (r["kind"].startswith("A1") and not b.startswith("A1")):
                     best[r["application"]] = r["kind"] + "|" + r["publication"]
-    bad, good, verified = check_quotes(store, cand, tmp)
+                if r.get("strict_answers") and r.get("office_action_date"):
+                    strict_dates[r["application"]] = r["office_action_date"]
+    # time split: the newest share of strictly parsed applications (by office-action date) is the test period
+    ds = sorted(strict_dates.values())
+    cutoff = ds[int(len(ds) * (1 - TEST_SHARE))] if ds else "9999"
+    test_fams = {fam.find(a) for a, d in strict_dates.items() if d >= cutoff}
+    C.log("Test period: office actions on or after %s; %d test families" % (cutoff, len(test_fams)))
+
+    def pick(r):
+        f = fam.find(r["application"])
+        if f in test_fams:
+            return "test" if r.get("strict_answers") and r.get("office_action_date", "") >= cutoff else None
+        return "train" if r.get("office_action_date", "") < cutoff else None
+
+    bad, good, verified, bad_keys = check_quotes(store, cand, tmp, pick)
     audit_rows = []
-    stats = {"applications": len(best), "rows": 0, "answers": 0, "rows_with_quote_verified_answer": 0,
+    stats = {"applications": len(best), "test_cutoff_office_action_date": cutoff, "rows": 0, "answers": 0,
+             "rows_by_split": {s: 0 for s in SPLITS}, "answers_by_split": {s: 0 for s in SPLITS},
+             "train_rows_with_strict_answers": 0, "rows_with_quote_verified_answer": 0,
              "quoted_citations_checked": sum(bad.values()) + sum(good.values()),
              "quoted_citations_matching": sum(good.values()),
              "claim_language_quotes_ignored": AUDIT.get("claim_quotes", 0),
-             "applications_dropped_quote_mismatch": len(bad), "scrapped_cited_paragraph_missing": 0,
-             "unreadable_rows": 0, "corpus_publications": len(index)}
-    writers, counts, shard_no, seen = {}, {"train": 0, "test": 0}, {"train": 0, "test": 0}, set()
+             "applications_with_a_quote_mismatch": len(bad), "loose_answers_dropped_quote_mismatch": 0,
+             "loose_answers_dropped_paragraph_missing": 0, "rows_scrapped_no_answer_left": 0,
+             "test_family_rows_not_used": 0, "unreadable_rows": 0, "corpus_publications": len(index)}
+    writers, counts, shard_no, seen = {}, {s: 0 for s in SPLITS}, {s: 0 for s in SPLITS}, set()
     out_files = {}
 
     def writer(split):
@@ -559,35 +594,60 @@ def run_final(store, st, tmp):
             out_files["%s/%s-%05d.jsonl.gz" % (split, split, shard_no[split])] = path
         return writers[split]
 
-    for p in cand:  # pass 2: check every answer against the corpus, write the final rows
+    def present(q, n):
+        return q in index and C.in_ranges(index[q], n)
+
+    for p in cand:  # pass 2: check every answer against the corpus, assign the split, write the final rows
         with gzip.open(p, "rt") as f:
             for line in f:
                 try:  # any unreadable row is dropped
                     r = json.loads(line)
-                    if best[r["application"]] != r["kind"] + "|" + r["publication"] or r["id"] in seen:
+                    app = r["application"]
+                    if best[app] != r["kind"] + "|" + r["publication"] or r["id"] in seen:
                         continue
                     seen.add(r["id"])
-                    if r["application"] in bad:
-                        continue  # a quoted citation in this action did not match its paragraph: distrust the whole action
-                    ok = [[q, n] for q, n in r["answers"] if q in index and C.in_ranges(index[q], n)]
-                    if len(ok) != len(r["answers"]):  # any cited paragraph missing or unreadable: drop the whole claim
-                        stats["scrapped_cited_paragraph_missing"] += 1
-                        continue
-                    r["quote_verified"] = [[q, n] for q, n in ok if (r["application"], "%s|%d" % (q, n)) in verified]
-                    family = fam.find(r["application"])
-                    split = "test" if int(hashlib.sha1(family.encode()).hexdigest(), 16) % 20 == 0 else "train"
-                    row = {k: r[k] for k in ("id", "application", "publication", "claim_number", "claim_text",
-                                             "claim_text_with_parents", "independent", "answers", "quote_verified",
-                                             "office_action_date", "art_unit")}
+                    loose = []
+                    for q, n in r["answers"]:
+                        if (app, "%s|%d" % (q, n)) in bad_keys:
+                            stats["loose_answers_dropped_quote_mismatch"] += 1
+                        elif not present(q, n):
+                            stats["loose_answers_dropped_paragraph_missing"] += 1
+                        else:
+                            loose.append([q, n])
+                    strict = r.get("strict_answers")
+                    if strict and (app in bad or not all(present(q, n) for q, n in strict)):
+                        strict = None  # strict tier: one bad quote or missing paragraph disqualifies it
+                    family = fam.find(app)
+                    date = r.get("office_action_date") or ""
+                    if family in test_fams:
+                        if not (strict and date >= cutoff):
+                            stats["test_family_rows_not_used"] += 1
+                            continue  # keeps every test family entirely out of training
+                        split, answers = "test", strict
+                    else:
+                        if not loose:
+                            stats["rows_scrapped_no_answer_left"] += 1
+                            continue
+                        split, answers = ("train" if date < cutoff else "train_after_cutoff"), loose
+                    keys = {(app, "%s|%d" % (q, n)) for q, n in answers}
+                    row = {k: r.get(k) for k in ("id", "application", "publication", "claim_number", "claim_text",
+                                                 "claim_text_with_parents", "independent", "filed",
+                                                 "effective_date", "office_action_date", "art_unit")}
+                    row["answers"] = answers
+                    row["strict_answers"] = strict
+                    row["quote_verified"] = [[q, n] for q, n in answers if (app, "%s|%d" % (q, n)) in verified]
                     row["family"] = family
                     writer(split).write(json.dumps(row) + "\n")
                     if r["id"] in AUDIT.get("ids", ()) and len(audit_rows) < AUDIT_N:
                         audit_rows.append(dict(row, split=split, cited_paragraph_text={
-                            "%s|%d" % (q, n): AUDIT["paras"].get("%s|%d" % (q, n)) for q, n in row["answers"]}))
+                            "%s|%d" % (q, n): AUDIT["paras"].get("%s|%d" % (q, n)) for q, n in answers}))
                     counts[split] += 1
                     stats["rows"] += 1
+                    stats["answers"] += len(answers)
+                    stats["rows_by_split"][split] += 1
+                    stats["answers_by_split"][split] += len(answers)
+                    stats["train_rows_with_strict_answers"] += bool(split != "test" and strict)
                     stats["rows_with_quote_verified_answer"] += bool(row["quote_verified"])
-                    stats["answers"] += len(row["answers"])
                 except Exception:
                     stats["unreadable_rows"] += 1
         os.remove(p)
@@ -619,7 +679,7 @@ def run_final(store, st, tmp):
     out_files["evaluate.py"] = os.path.join(HERE, "evaluate.py")
     st["final_done"] = True
     out_files["state/state.json"] = state_file(st, tmp)
-    stale = [f for f in store.files("train/") + store.files("test/") if f not in out_files]
+    stale = [f for d in SPLITS for f in store.files(d + "/") if f not in out_files]
     store.put(out_files, "final dataset", delete=stale)
     C.log("Done:", json.dumps(stats))
     return stats
@@ -653,7 +713,7 @@ def main(store=None):
         return "continue"
     if not run_appxml(store, st, cfg, tmp):
         return "continue"
-    if time_left() < 1800:
+    if time_left() < FINAL_MIN * 60:  # the join needs most of a run: start it fresh in the next one
         return "continue"
     run_final(store, st, tmp)
     return "complete"

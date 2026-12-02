@@ -282,8 +282,13 @@ def parse_json_bytes(b):
                     pass
 
 
+PUB11 = re.compile(r"^\d{11}$")
+
+
 def oa_row(rec):
-    """Parse one office-action record -> label row, or (None, reason)."""
+    """Parse one office-action record -> label row, or (None, reason).
+    Two tiers: 'labels' (training answers: the strict parse where the action is strictly clean, else the looser
+    v7 attribution) and 'strict' (only when the whole action passes the strict parser; used for the test set)."""
     sec = rec.get("sections") if isinstance(rec.get("sections"), dict) else {}
     code = first(rec.get("documentCode") or rec.get("legacyDocumentCodeIdentifier")
                  or sec.get("legacyDocumentCodeIdentifier"))
@@ -295,13 +300,10 @@ def oa_row(rec):
     if not text or len(text) < 500:
         return None, "no_text"
     if AMEND.search(text) or RESPONSE.search(text):
-        return None, "responds_to_amendment"
+        return None, "responds_to_amendment"  # claims may differ from the published ones
     app = digits(first(rec.get("patentApplicationNumber") or rec.get("applicationNumberText")))
     if len(app) != 8:
         return None, "bad_app_number"
-    labels, quotes, why = P.parse_office_action_strict(text)
-    if why:
-        return None, why
     m = PENDING.search(text)
     pending_max = None
     if m:
@@ -312,15 +314,34 @@ def oa_row(rec):
     filed = oa_event(rec)[3]
     if not filed or filed < ARCHIVE_START:
         return None, "filed_before_archive"  # an earlier action could exist outside the archive
+    s_labels, s_quotes, s_why = P.parse_office_action_strict(text)
+    try:
+        l_labels, l_quotes = P.parse_office_action_full(text)
+    except Exception:
+        l_labels, l_quotes = {}, {}
+    l_labels = {k: {(p, n) for p, n in v if PUB11.match(str(p))} for k, v in l_labels.items()}
+    l_labels = {k: v for k, v in l_labels.items() if v}
+    strict = None
+    if not s_why and s_labels:
+        strict = {str(k): sorted([p, n] for p, n in v) for k, v in s_labels.items()}
+    labels = {str(k): sorted([p, n] for p, n in v) for k, v in l_labels.items()}
+    if strict:
+        labels.update(strict)  # where the strict parse exists it decides that claim's answers
+    if not labels:
+        return None, s_why or "no_citations"
+    quotes = {"%s|%d" % k: v for k, v in l_quotes.items()}
+    quotes.update({"%s|%d" % k: v for k, v in s_quotes.items()})
     return {
         "app": app,
         "date": (first(rec.get("submissionDate") or sec.get("submissionDate")) or "")[:10],
         "art_unit": str(first(rec.get("groupArtUnitNumber") or sec.get("groupArtUnitNumber")) or ""),
         "pending_max": pending_max,
         "filed": filed,
-        "labels": {str(k): sorted([p, n] for p, n in v) for k, v in labels.items()},
-        "quotes": {"%s|%d" % k: v for k, v in quotes.items()},
-    }, "kept"
+        "labels": labels,
+        "strict": strict,
+        "strict_why": s_why,
+        "quotes": quotes,
+    }, ("kept_strict" if strict else "kept_loose:" + (s_why or "empty"))
 
 
 def stage_oact(cfg, st, limit=None):
@@ -400,6 +421,28 @@ DESC = re.compile(r"<description\b.*?</description>|<subdoc-description\b.*?</su
 RELATED = re.compile(r"<us-related-documents>.*?</us-related-documents>|<continuity-data>.*?</continuity-data>", re.S)
 REL_DOC = re.compile(r"<(?:parent-doc|child-doc|us-provisional-application|provisional-application)>\s*"
                      r"<document-id>.*?<doc-number>\s*([^<]+?)\s*</doc-number>", re.S)
+
+
+PUB_DATE = re.compile(r"<publication-reference>.*?<date>\s*(\d{8})\s*</date>", re.S)
+OLD_PUB_DATE = re.compile(r"<document-date>\s*(\d{8})\s*</document-date>")
+REL_DATE = re.compile(r"<(?:date|filing-date)>\s*(\d{8})\s*</(?:date|filing-date)>")
+
+
+def iso(d):
+    return "%s-%s-%s" % (d[:4], d[4:6], d[6:8]) if d and len(d) == 8 and d[:2] in ("19", "20") else ""
+
+
+def pub_date(head):
+    m = PUB_DATE.search(head) or OLD_PUB_DATE.search(head)
+    return iso(m.group(1)) if m else ""
+
+
+def earliest_related_date(doc):
+    """Earliest filing date of any parent or provisional application the publication claims (priority chain)."""
+    rel = RELATED.search(doc)
+    ds = [iso(d) for d in REL_DATE.findall(rel.group(0))] if rel else []
+    ds = [d for d in ds if d]
+    return min(ds) if ds else ""
 
 
 def doc_ids(head):
@@ -753,10 +796,10 @@ def cmd_test(cfg):
     log("  ", json.dumps(counts))
     for e in examples:
         log("  example:", json.dumps(e)[:600])
-    if not counts.get("kept"):
+    if not any(k.startswith("kept") for k in counts):
         describe_zip(z)
     os.remove(z)
-    if not counts.get("kept"):
+    if not any(k.startswith("kept") for k in counts):
         raise SystemExit("No usable office actions found in the test file - send this output to Claude.")
     log("TEST 3/3: publication full-text files (claims, dependency chains, paragraphs)")
     pid = find_appxml_product(cfg)
@@ -770,7 +813,7 @@ def cmd_test(cfg):
         with zipfile.ZipFile(z) as zz:
             names = zz.namelist()
         log("  [%s] %d members: %s" % (g["fileName"], len(names), names[:6]))
-        n = ok = shown = n_claims = deps = broken = 0
+        n = ok = shown = n_claims = deps = broken = dated = 0
         for doc in split_docs(z):
             n += 1
             if n <= 2 and os.environ.get("PM_TEST_DUMP"):
@@ -781,6 +824,10 @@ def cmd_test(cfg):
             paras, cl = paragraphs(doc), claims(doc)
             if pub and app and paras and cl:
                 ok += 1
+                dated += bool(pub_date(doc[:6000]))
+                if ok <= 3:
+                    log("  dates: pub %s published %s, earliest related filing %s" % (
+                        pub, pub_date(doc[:6000]) or "?", earliest_related_date(doc) or "-"))
                 for k in cl:
                     n_claims += 1
                     _, indep, complete = with_parents(cl, int(k))
@@ -796,7 +843,8 @@ def cmd_test(cfg):
                     shown += 1
         os.remove(z)
         log("  [%s] %d documents, %d with pub no., app no., claims and paragraphs; %d claims, %d dependent, "
-            "%d with a broken dependency chain" % (g["fileName"], n, ok, n_claims, deps, broken))
+            "%d with a broken dependency chain; %d with a publication date" % (
+                g["fileName"], n, ok, n_claims, deps, broken, dated))
         if not ok:
             raise SystemExit("Could not read publication file %s - send this output to Claude." % g["fileName"])
     log("ALL TESTS PASSED. Free disk: %.0f GB" % free_gb())
