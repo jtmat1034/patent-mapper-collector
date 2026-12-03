@@ -8,14 +8,14 @@ on:
         description: "test = check the API key and real file formats; run = build"
         default: run
         type: choice
-        options: [run, test, spotcheck, rejoin, auditdump, auditeval, describe, pubdump]
+        options: [run, test, spotcheck, rejoin, auditdump, auditeval, describe, pubdump, oatext]
       pub_files:
         description: "test mode: which publication files to check (0 = oldest, -1 = newest)"
         default: "-1"
   schedule:
     - cron: "41 */6 * * *"   # safety net: restarts the chain if a run ever fails to hand off
 concurrency:
-  group: ${{ (github.event.inputs.mode == 'test' || github.event.inputs.mode == 'spotcheck' || github.event.inputs.mode == 'describe' || github.event.inputs.mode == 'pubdump') && format('collect-{0}', github.event.inputs.mode) || 'collect' }}
+  group: ${{ (github.event.inputs.mode == 'test' || github.event.inputs.mode == 'spotcheck' || github.event.inputs.mode == 'describe' || github.event.inputs.mode == 'pubdump' || github.event.inputs.mode == 'oatext') && format('collect-{0}', github.event.inputs.mode) || 'collect' }}
   cancel-in-progress: false
 permissions:
   contents: read
@@ -75,6 +75,13 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python tools/describe.py
+      - name: Print office-action text of audit rows
+        if: ${{ github.event.inputs.mode == 'oatext' }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          PM_IDS: ${{ github.event.inputs.pub_files }}
+          PM_TERMS: "Sannan,0232681,claim 19,Regarding claim 19,0037,Neal,Rush,Ju,Kitaoka,0015"
+        run: python tools/oatext.py
       - name: Dump paragraphs of given publications
         if: ${{ github.event.inputs.mode == 'pubdump' }}
         env:
@@ -91,7 +98,7 @@ jobs:
           python tools/auditeval.py audit/audit.jsonl.gz
       - name: Build
         id: build
-        if: ${{ github.event.inputs.mode != 'test' && github.event.inputs.mode != 'spotcheck' && github.event.inputs.mode != 'rejoin' && github.event.inputs.mode != 'auditdump' && github.event.inputs.mode != 'auditeval' && github.event.inputs.mode != 'describe' && github.event.inputs.mode != 'pubdump' }}
+        if: ${{ github.event.inputs.mode != 'test' && github.event.inputs.mode != 'spotcheck' && github.event.inputs.mode != 'rejoin' && github.event.inputs.mode != 'auditdump' && github.event.inputs.mode != 'auditeval' && github.event.inputs.mode != 'describe' && github.event.inputs.mode != 'pubdump' && github.event.inputs.mode != 'oatext' }}
         env:
           USPTO_API_KEY: ${{ secrets.USPTO_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
