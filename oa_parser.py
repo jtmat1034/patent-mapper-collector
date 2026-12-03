@@ -9,7 +9,7 @@ Main entry point: parse_office_action(text) -> {claim_number: set((ref, paragrap
 import re
 from collections import OrderedDict
 
-VERSION = 9  # bump when labels change; the cloud run then re-parses every office-action file
+VERSION = 10  # bump when labels change; the cloud run then re-parses every office-action file
 
 # --- reference numbers ----------------------------------------------------------------
 
@@ -27,7 +27,7 @@ GRANTED = re.compile(r"(?<![\d,/.])(?:\d{1,2},\d{3},\d{3}|(?<=US)\s?\d{7,8}(?=\s
 DOC_NUMBER = re.compile(r"\d[\d,]{5,}|\b(?:WO|JP|EP|CN|KR|DE|FR|GB|TW)\s*[-:]?\s*\d|\bPat(?:ent)?\.?\s*No", re.I)
 STATEMENT_START = re.compile(r"(?:unpatentable\s+over|obvious\s+over|anticipated\s+by|anticipated\s+over)\s+", re.I)
 REF_SPLIT = re.compile(r"\b(?:further\s+)?in\s+view\s+of\b|\band\s+(?:further\s+)?(?:in\s+view\s+of\s+)?(?=[A-Z])|;|"
-                       r"\bas\s+evidenced\s+by\b", re.I)
+                       r"\bas\s+evidenced\s+by\b|\bwith\s+or\s+without\b|\band/or\b|\bor\b", re.I)
 # 'Yanagawa '451' style shorthand
 SHORT = re.compile(r"([^\W\d_][\w'\-]+)\s*[‘’'`]\s*(\d{3})\b")
 
@@ -105,14 +105,24 @@ CAP = _Cap()
 ALIAS = re.compile(r"^[^)\n]{0,40}?hereinafter\s*[\"“‘']?\s*([^\W\d_][\w'\-]+)", re.I)
 
 
+NAME_GAP = re.compile(r"^(?:[\s,.:;\-#()]|et\.?\s*al\b|\b(?:US|U\.S|PG|PGPUB|Pub|Publication|Pre-?Grant|Patent|Pat|"
+                      r"Application|Appl|App|No|Nos|Number|Doc|Document|Serial|Published|A1|A2|A9)\b)*$", re.I)
+
+
 def surname_before(text, pos):
     """Inventor surname written just before a publication number (e.g. 'Liang et al. (US ...')."""
     window = text[max(0, pos - 120):pos]
     paren = window.rfind("(")
     if paren >= 0 and ")" not in window[paren:]:
         window = window[:paren]  # 'Sudo (WO ..., English translation US 2012/...' -> name before '('
-    cands = [m.group(0) for m in CAP.finditer(window) if m.group(0).lower() not in STOP_WORDS]
-    return cands[-1] if cands else None
+    cands = [m for m in CAP.finditer(window) if m.group(0).lower() not in STOP_WORDS]
+    if not cands:
+        return None
+    # the name must sit right before the number, with only 'et al.', punctuation and words like 'US Pub. No.'
+    # between them ('EVOH is not suggested or disclosed US2015...' names nothing)
+    if not NAME_GAP.match(window[cands[-1].end():]):
+        return None
+    return cands[-1].group(0)
 
 
 FOREIGN_BEFORE = re.compile(r"\b(?:KR|JP|CN|WO|EP|DE|TW|FR|GB|CA|AU|IN|RU|BR|ES|IT|NL|SE|CH|DK)\s*[-:]?\s*(?:10-)?\s*$")
@@ -302,7 +312,8 @@ def attribute(seg, pos, refs, mention_ends, strict):
     return last_pub
 
 
-SELF_AFTER = re.compile(r"^[\s\]\)]*(?:above|supra|herein|of\s+(?:this|the\s+(?:present|instant|current|pending|subject))\s+"
+SELF_AFTER = re.compile(r"^[\s\]\)]*(?:above|supra|herein|of\s+the\s+(?:original\s+|as[\s\-]filed\s+)?(?:specification|spec|disclosure)\b|"
+                        r"of\s+(?:this|the\s+(?:present|instant|current|pending|subject))\s+"
                         r"(?:office\s+)?(?:action|disclosure|specification|application|spec)|"
                         r"of\s+(?:the\s+)?applicant'?s?)", re.I)
 SELF_BEFORE = re.compile(r"(?:instant|present|applicant'?s?|pending|subject|this)\s+(?:office\s+action|action|disclosure|"
