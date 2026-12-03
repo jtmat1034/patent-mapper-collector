@@ -81,7 +81,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           PM_IDS: ${{ github.event.inputs.pub_files }}
           PM_TERMS: "Sannan,0232681,claim 19,Regarding claim 19,0037,Neal,Rush,Ju,Kitaoka,0015"
-        run: python tools/oatext.py
+        run: python tools/oatext.py && python tools/oadump.py
       - name: Dump paragraphs of given publications
         if: ${{ github.event.inputs.mode == 'pubdump' }}
         env:
