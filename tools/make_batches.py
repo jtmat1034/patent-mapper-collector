@@ -38,7 +38,7 @@ items = []
 for r in rows:
     text = r.get("office_action_text") or ""
     items.append({
-        "id": r["id"], "claim_number": r["claim_number"],
+        "id": r["id"], "split": r.get("split"), "claim_number": r["claim_number"],
         "claim_text_with_parents": r["claim_text_with_parents"][:4000],
         "answers": [{"reference": q, "paragraph": n,
                      "paragraph_text": (r["cited_paragraph_text"].get("%s|%d" % (q, n)) or "(missing)")[:1500]}
