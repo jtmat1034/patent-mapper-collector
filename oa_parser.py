@@ -406,10 +406,17 @@ def parse_office_action(text, strict=True):
 UNSTATED = [0]  # claims dropped by the last parse because no 102/103 statement named them (for test reporting)
 
 
+NOT_RELIED = re.compile(r"prior\s+art\s+(?:made\s+of\s+record|cited|of\s+record)[^.]{0,80}?not\s+relied\s+upon|"
+                        r"(?:^|\n)[ \t]*(?-i:Pertinent\s+(?:Prior\s+)?Art)\b", re.I)
+
+
 def parse_office_action_full(text, strict=True):
     """Return (labels, quotes): labels {claim_number: {(reference, paragraph), ...}} for 102/103 paragraph
     citations, kept only for claims named in a 102/103 rejection statement; quotes {(reference, paragraph): text}
     for citations the examiner quoted."""
+    m = NOT_RELIED.search(text or "")
+    if m:
+        text = text[:m.start()]  # the 'pertinent art not relied upon' list cites nothing against the claims
     if not text:
         return {}, {}
     import bisect
