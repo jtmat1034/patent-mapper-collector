@@ -9,7 +9,7 @@ Main entry point: parse_office_action(text) -> {claim_number: set((ref, paragrap
 import re
 from collections import OrderedDict
 
-VERSION = 10  # bump when labels change; the cloud run then re-parses every office-action file
+VERSION = 11  # bump when labels change; the cloud run then re-parses every office-action file
 
 # --- reference numbers ----------------------------------------------------------------
 
@@ -36,7 +36,7 @@ SHORT = re.compile(r"([^\W\d_][\w'\-]+)\s*[‘’'`]\s*(\d{3})\b")
 SECTION_HEAD = re.compile(
     r"(?:^|\n|\.|\|)\s*(?:Regarding|As\s+to|As\s+per|With\s+(?:respect|regard)\s+to|Referring\s+to|"
     r"In\s+re(?:gard\s+to)?|In\s+reference\s+to|Concerning|Considering|Consider|For|Per|In|Re:?|re)\s*"
-    r"(?:independent\s+|dependent\s+|the\s+)?claims?\s+(\d+(?:\s*(?:-|–|to|through|,(?:\s*and)?|and|&)\s*\d+)*)",
+    r"(?:independent\s+|dependent\s+|the\s+)?claims?(?:\s*\(s\))?\s+(\d+(?:\s*(?:-|–|to|through|,(?:\s*and)?|and|&)\s*\d+)*)",
     re.I)
 RANGE = re.compile(r"(\d+)\s*(?:(?:-|–|to|through)\s*(\d+))?")
 
@@ -541,6 +541,8 @@ def parse_office_action_strict(text):
     ev_pos = [e[0] for e in events]
     heads = list(SECTION_HEAD.finditer(text))
     stated = rejected_claims(text)
+    stmts = [(m.start(), set(claim_numbers(m.group(1)))) for m in REJ_STMT.finditer(text) if m.group(2) in ("102", "103")]
+    stmt_pos = [p for p, _ in stmts]
     labels, quotes = OrderedDict(), {}
     for i, h in enumerate(heads):
         k = bisect.bisect_left(ev_pos, h.start())
@@ -559,6 +561,9 @@ def parse_office_action_strict(text):
             continue
         if not refs:
             return {}, {}, "section_names_no_reference"
+        j = bisect.bisect_left(stmt_pos, h.start())
+        if j and not set(claims) <= stmts[j - 1][1]:
+            return {}, {}, "section_claim_not_in_its_rejection"  # e.g. 'Regarding claim 2' under claim 3's rejection
         head_end = h.end() - h.start()
         specific = len(claims) > 1 and any(clause_claims(seg, pos, claims, head_end) for pos, _, _ in cites)
         per_claim = {}
