@@ -760,6 +760,8 @@ def final_p2(store, tmp, st, ck, cand):
     out_files["state/state.json"] = state_file(st, tmp)
     keep = set(ck["out_names"]) | set(out_files)
     stale = [f for d in SPLITS for f in store.files(d + "/") if f not in keep]
+    live = set(current_remote(store, "corpus/", "appxml_done", "appxml_skipped"))
+    stale += [f for f in store.files("corpus/") if f not in live]  # answer-bank files from older builds
     if CKPT in store.files("work/final/"):
         stale.append(CKPT)
     store.put(out_files, "final dataset", delete=stale)
