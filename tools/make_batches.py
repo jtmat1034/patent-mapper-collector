@@ -11,6 +11,8 @@ def windows(text, claim, answers):
         spans.append((m.start() - 100, m.end() + 900))
     for m in re.finditer(r"(?:Regarding|As (?:to|per)|With respect to|For|Referring to|Consider(?:ing)?|In re)\s*(?:independent |dependent |the )?claims?\s+[\d,\-–and &]*\b%d\b" % claim, text, re.I):
         spans.append((m.start(), m.end() + 2500))
+    for m in re.finditer(r"(?:unpatentable|obvious|anticipated)\s+(?:over|by)\s", text, re.I):
+        spans.append((m.start() - 200, m.end() + 700))  # rejection statements: which name is which publication
     for _, n in answers:
         for pat in (r"\[\s*0*%d\s*\]" % n, r"(?:¶+|para(?:graph)?s?\.?|par\.)\s*\[?\s*0*%d\b" % n, r"(?<![\d./,])0*%04d(?![\d/])" % n):
             for m in re.finditer(pat, text, re.I):
